@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented here.
 
+## [0.3.0] - 2026-06-08
+
+### Added
+- Enumeration freshness check: before deleting, groups stale assets by enumeration_id and checks whether each parent enumeration has completed recently
+- If an enumeration hasn't run since before the staleness cutoff, offers to re-trigger discovery via `POST /v1/asset/enumerate/{id}/rescan`
+- After rescans complete, re-scans the full asset inventory and drops any assets that were refreshed — only truly stale assets proceed to deletion
+- `--no-rescan` flag to skip the enumeration freshness check entirely
+- Rescan polling with configurable timeout (600s default) and 30s poll interval
+
 ## [0.2.0] - 2026-05-29
 
 ### Fixed

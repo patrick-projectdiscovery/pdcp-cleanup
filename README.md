@@ -197,6 +197,7 @@ Useful for validating that `DELETE /v1/assets/{asset_id}` works with your accoun
 | `--yes` | flag | off | Skip the interactive confirmation prompt. Requires `--days` ≥ 30 unless `--force` is also set. |
 | `--force` | flag | off | Override safety checks (high stale percentage, low `--days` with `--yes`). |
 | `--limit` | `int` | `0` | Only delete the first N stale assets (0 = no limit). Useful for testing and staged rollouts. |
+| `--no-rescan` | flag | off | Skip the enumeration freshness check (don't offer to re-run stale discoveries). |
 | `--verbose` | flag | off | Print details of every stale asset found (ID, host, port, last seen, created). |
 | `--output` | `str` | auto | Path to write a CSV of stale assets. Auto-generated on `--execute` if not specified. |
 | `--log-level` | `str` | `INFO` | Python logging level: `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
@@ -213,16 +214,18 @@ Useful for validating that `DELETE /v1/assets/{asset_id}` works with your accoun
 
 4. **Summary report** — Prints total assets scanned, stale count, and the date range of stale assets (oldest and most recently stale).
 
-5. **Safety checks** (before any deletion):
+5. **Enumeration freshness check** (unless `--no-rescan`) — Groups stale assets by `enumeration_id` and fetches each enumeration's metadata via `GET /v1/asset/enumerate/{id}`. If an enumeration's `completed_at` is older than the staleness cutoff, the assets may only look stale because discovery hasn't re-run. The script reports these enumerations and asks whether to re-trigger them via `POST /v1/asset/enumerate/{id}/rescan`. After rescans complete, the inventory is re-scanned and any refreshed assets are removed from the stale list.
+
+6. **Safety checks** (before any deletion):
    - If >50% of the inventory is flagged stale, the script aborts (likely means scans stopped running, not that assets should be deleted). Override with `--force`.
    - If `--days` < 30 and `--yes` is set, the script aborts (prevents automation from using an accidentally low threshold). Override with `--force`.
    - If `--days` < 7, a warning is printed regardless of mode.
 
-6. **CSV export** — Writes stale assets to CSV: `id, name, host, port, status_code, updated_at, created_at, enumeration_id`. Auto-generated with a timestamped filename on `--execute` if `--output` is not specified, so every execution has an audit trail.
+7. **CSV export** — Writes stale assets to CSV: `id, name, host, port, status_code, updated_at, created_at, enumeration_id`. Auto-generated with a timestamped filename on `--execute` if `--output` is not specified, so every execution has an audit trail.
 
-7. **Deletion** (only with `--execute`) — Iterates over each stale asset and sends `DELETE /v1/assets/{asset_id}`. Only the specific stale assets are removed, not entire enumerations. If the very first delete fails, the script aborts immediately (endpoint may not be available). If 10 consecutive deletes fail mid-run, the script aborts (cascading failure). Failed requests are retried up to 3 times with exponential backoff.
+8. **Deletion** (only with `--execute`) — Iterates over each stale asset and sends `DELETE /v1/assets/{asset_id}`. Only the specific stale assets are removed, not entire enumerations. If the very first delete fails, the script aborts immediately (endpoint may not be available). If 10 consecutive deletes fail mid-run, the script aborts (cascading failure). Failed requests are retried up to 3 times with exponential backoff.
 
-8. **Final summary** — Reports total deleted and total failed.
+9. **Final summary** — Reports total deleted and total failed.
 
 ---
 
@@ -286,6 +289,44 @@ Response (200 OK):
 Deletes a single asset by its content ID (the `id` field from the listing response, cast to string). This removes only the specified asset, not the entire parent enumeration.
 
 > **Note:** The bulk endpoint `DELETE /v1/asset/enumerate` with `{"asset_ids": [...]}` exists but expects enumeration UUIDs — it deletes entire enumerations, not individual assets. This script uses the per-asset endpoint instead for precision.
+
+---
+
+### Get Enumeration Details
+
+```
+GET /v1/asset/enumerate/{enumerate_id}
+
+Response (200 OK):
+{
+  "data": {
+    "status":        "completed",
+    "completed_at":  "2026-05-01T12:00:00Z",
+    "updated_at":    "2026-05-01T12:00:00Z",
+    "created_at":    "2026-01-15T08:00:00Z",
+    "total_assets":  150,
+    "new_assets":    3,
+    "is_rescan":     false
+  }
+}
+```
+
+Used by the enumeration freshness check to determine if a discovery scan backing stale assets has run recently.
+
+---
+
+### Rescan Enumeration
+
+```
+POST /v1/asset/enumerate/{enumerate_id}/rescan
+
+Response (200 OK):
+{
+  "id": "new-scan-uuid"
+}
+```
+
+Re-runs an existing enumeration configuration. The rescan is asynchronous — the script polls `GET /v1/asset/enumerate/{enumerate_id}` until `status` indicates completion.
 
 ---
 

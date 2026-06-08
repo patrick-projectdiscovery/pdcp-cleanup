@@ -61,7 +61,7 @@ DEPENDENCIES
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 import argparse
 import csv
@@ -84,6 +84,8 @@ import requests
 API_BASE_URL = "https://api.projectdiscovery.io"
 LIST_ENDPOINT = "/v1/asset/enumerate/contents"
 DELETE_ASSET_ENDPOINT = "/v1/assets/{asset_id}"  # per-asset deletion
+GET_ENUMERATION_ENDPOINT = "/v1/asset/enumerate/{enumerate_id}"
+RESCAN_ENUMERATION_ENDPOINT = "/v1/asset/enumerate/{enumerate_id}/rescan"
 
 DEFAULT_DAYS = 90
 DEFAULT_BATCH_SIZE = 100
@@ -94,6 +96,9 @@ DEFAULT_WORKERS = 5   # concurrent page-fetch threads
 MAX_DELETE_RETRIES = 3
 MAX_FETCH_RETRIES = 3
 RETRY_BASE_DELAY = 1  # seconds — doubles each retry: 1s, 2s, 4s
+
+RESCAN_POLL_INTERVAL = 30  # seconds between status checks
+RESCAN_TIMEOUT = 600  # max seconds to wait for a rescan to complete
 
 CSV_HEADERS = ["id", "name", "host", "port", "status_code", "updated_at", "created_at", "enumeration_id"]
 
@@ -475,6 +480,261 @@ def collect_stale_assets(
 
 
 # ---------------------------------------------------------------------------
+# Enumeration freshness check and rescan
+# ---------------------------------------------------------------------------
+
+def get_enumeration_details(
+    session: requests.Session,
+    enumerate_id: str,
+) -> Optional[dict]:
+    """Fetch metadata for a single enumeration. Returns the data dict or None on failure."""
+    url = f"{API_BASE_URL}{GET_ENUMERATION_ENDPOINT}".format(enumerate_id=enumerate_id)
+    for attempt in range(MAX_FETCH_RETRIES):
+        if attempt > 0:
+            time.sleep(RETRY_BASE_DELAY * (2 ** (attempt - 1)))
+        try:
+            resp = session.get(url, timeout=15)
+        except requests.exceptions.RequestException as exc:
+            log.debug("Enumeration %s: request error (attempt %d): %s", enumerate_id, attempt + 1, exc)
+            continue
+        if resp.status_code == 429:
+            time.sleep(_safe_retry_after(resp))
+            continue
+        if resp.status_code in (500, 502, 503, 504):
+            continue
+        if resp.status_code == 404:
+            log.debug("Enumeration %s: not found (404).", enumerate_id)
+            return None
+        if not resp.ok:
+            log.debug("Enumeration %s: HTTP %d.", enumerate_id, resp.status_code)
+            return None
+        try:
+            body = resp.json()
+        except json.JSONDecodeError:
+            return None
+        return body.get("data") or body
+    return None
+
+
+def find_stale_enumerations(
+    session: requests.Session,
+    stale_assets: list[dict],
+    cutoff: datetime,
+) -> list[dict]:
+    """
+    Group stale assets by enumeration_id, fetch each enumeration's metadata,
+    and return enumerations whose last completion predates the staleness cutoff.
+
+    These are enumerations where assets look stale only because discovery
+    hasn't been re-run — not because the hosts are actually gone.
+    """
+    enum_ids: dict[str, int] = {}
+    for asset in stale_assets:
+        eid = asset.get("enumeration_id", "")
+        if eid:
+            enum_ids[eid] = enum_ids.get(eid, 0) + 1
+
+    if not enum_ids:
+        return []
+
+    log.info("Checking freshness of %d enumeration(s) backing stale assets …", len(enum_ids))
+
+    stale_enums = []
+    for eid, asset_count in enum_ids.items():
+        details = get_enumeration_details(session, eid)
+        if not details:
+            log.debug("Enumeration %s: could not fetch details — skipping.", eid)
+            continue
+
+        completed_raw = details.get("completed_at") or details.get("updated_at")
+        completed_dt = parse_timestamp(completed_raw, 0) if completed_raw else None
+
+        if completed_dt is None or completed_dt < cutoff:
+            stale_enums.append({
+                "enumerate_id": eid,
+                "stale_asset_count": asset_count,
+                "last_completed": completed_raw or "(unknown)",
+                "status": details.get("status", "(unknown)"),
+            })
+
+    return stale_enums
+
+
+def prompt_rescan_confirmation(stale_enums: list[dict]) -> bool:
+    """Ask the user whether to re-run stale enumerations before proceeding."""
+    print()
+    print("=" * 60)
+    print("  STALE ENUMERATIONS DETECTED")
+    print("=" * 60)
+    print()
+    print("  The following enumerations haven't completed recently.")
+    print("  Their assets may only appear stale because discovery")
+    print("  hasn't re-run — not because the hosts are gone.")
+    print()
+    for e in stale_enums:
+        print(
+            f"    {e['enumerate_id']}  "
+            f"({e['stale_asset_count']} stale asset(s), "
+            f"last completed: {e['last_completed']}, "
+            f"status: {e['status']})"
+        )
+    print()
+    total_assets = sum(e["stale_asset_count"] for e in stale_enums)
+    print(f"  Re-scanning {len(stale_enums)} enumeration(s) could refresh up to {total_assets:,} asset(s).")
+    print()
+    answer = input("  Re-run these enumerations before proceeding? [y/N]: ").strip().lower()
+    return answer in ("y", "yes")
+
+
+def trigger_rescan(session: requests.Session, enumerate_id: str) -> Optional[str]:
+    """Trigger a rescan for an enumeration. Returns the new scan ID or None on failure."""
+    url = f"{API_BASE_URL}{RESCAN_ENUMERATION_ENDPOINT}".format(enumerate_id=enumerate_id)
+    for attempt in range(MAX_FETCH_RETRIES):
+        if attempt > 0:
+            time.sleep(RETRY_BASE_DELAY * (2 ** (attempt - 1)))
+        try:
+            resp = session.post(url, timeout=30)
+        except requests.exceptions.RequestException as exc:
+            log.warning("Rescan %s: request error (attempt %d): %s", enumerate_id, attempt + 1, exc)
+            continue
+        if resp.status_code == 429:
+            time.sleep(_safe_retry_after(resp))
+            continue
+        if resp.status_code in (500, 502, 503, 504):
+            continue
+        if resp.ok:
+            try:
+                body = resp.json()
+                return body.get("id", enumerate_id)
+            except json.JSONDecodeError:
+                return enumerate_id
+        log.error("Rescan %s: HTTP %d — %s", enumerate_id, resp.status_code, resp.text[:200])
+        return None
+    log.error("Rescan %s: all retries exhausted.", enumerate_id)
+    return None
+
+
+def wait_for_rescans(
+    session: requests.Session,
+    enum_ids: list[str],
+) -> dict[str, str]:
+    """
+    Poll enumeration status until all rescans complete or timeout.
+
+    Returns a dict mapping enumerate_id to final status.
+    """
+    pending = set(enum_ids)
+    results: dict[str, str] = {}
+    deadline = time.monotonic() + RESCAN_TIMEOUT
+
+    log.info("Waiting for %d rescan(s) to complete (timeout: %ds) …", len(pending), RESCAN_TIMEOUT)
+
+    while pending and time.monotonic() < deadline:
+        time.sleep(RESCAN_POLL_INTERVAL)
+        still_pending = set()
+        for eid in pending:
+            details = get_enumeration_details(session, eid)
+            if not details:
+                still_pending.add(eid)
+                continue
+            status = (details.get("status") or "").lower()
+            if status in ("completed", "finished", "done", "failed", "error"):
+                results[eid] = status
+                log.info("  Enumeration %s: %s", eid, status)
+            else:
+                still_pending.add(eid)
+        pending = still_pending
+        if pending:
+            elapsed = RESCAN_TIMEOUT - (deadline - time.monotonic())
+            log.info("  … %d rescan(s) still running (%.0fs elapsed) …", len(pending), elapsed)
+
+    for eid in pending:
+        results[eid] = "timeout"
+        log.warning("Enumeration %s: timed out after %ds.", eid, RESCAN_TIMEOUT)
+
+    return results
+
+
+def run_stale_enumeration_rescans(
+    session: requests.Session,
+    stale_assets: list[dict],
+    cutoff: datetime,
+    api_key: str,
+    team_id: Optional[str],
+    page_size: int,
+    verbose: bool,
+    workers: int,
+) -> tuple[list[dict], int]:
+    """
+    Check if stale assets belong to enumerations that haven't run recently.
+    If so, offer to rescan them, wait for completion, then re-collect stale assets.
+
+    Returns the (possibly reduced) stale asset list and updated total_scanned count.
+    Returns the original list unchanged if no rescans were triggered.
+    """
+    stale_enums = find_stale_enumerations(session, stale_assets, cutoff)
+
+    if not stale_enums:
+        log.info("All enumerations backing stale assets have run recently — no rescans needed.")
+        return stale_assets, 0
+
+    if not prompt_rescan_confirmation(stale_enums):
+        log.info("Rescan declined — proceeding with current stale asset list.")
+        return stale_assets, 0
+
+    # Trigger rescans
+    triggered = []
+    for e in stale_enums:
+        eid = e["enumerate_id"]
+        log.info("Triggering rescan for enumeration %s …", eid)
+        scan_id = trigger_rescan(session, eid)
+        if scan_id:
+            triggered.append(eid)
+            log.info("  Enumeration %s: rescan triggered (scan ID: %s).", eid, scan_id)
+        else:
+            log.warning("  Enumeration %s: rescan failed to trigger.", eid)
+
+    if not triggered:
+        log.warning("No rescans were successfully triggered — proceeding with current stale asset list.")
+        return stale_assets, 0
+
+    # Wait for rescans to complete
+    statuses = wait_for_rescans(session, triggered)
+
+    completed = [eid for eid, s in statuses.items() if s in ("completed", "finished", "done")]
+    failed = [eid for eid, s in statuses.items() if s not in ("completed", "finished", "done")]
+
+    if failed:
+        log.warning(
+            "%d rescan(s) did not complete successfully: %s",
+            len(failed),
+            ", ".join(f"{eid} ({statuses[eid]})" for eid in failed),
+        )
+
+    if not completed:
+        log.warning("No rescans completed successfully — proceeding with current stale asset list.")
+        return stale_assets, 0
+
+    # Re-collect stale assets with refreshed data
+    log.info(
+        "%d rescan(s) completed. Re-scanning asset inventory to check for refreshed assets …",
+        len(completed),
+    )
+    new_stale, new_total = collect_stale_assets(api_key, team_id, page_size, cutoff, verbose, workers)
+
+    refreshed = len(stale_assets) - len(new_stale)
+    if refreshed > 0:
+        log.info(
+            "%d asset(s) were refreshed by the rescan(s) and are no longer stale.",
+            refreshed,
+        )
+    else:
+        log.info("No assets were refreshed — all previously stale assets remain stale.")
+
+    return new_stale, new_total
+
+
+# ---------------------------------------------------------------------------
 # Summary printing
 # ---------------------------------------------------------------------------
 
@@ -785,6 +1045,11 @@ def parse_args() -> argparse.Namespace:
         help="Only delete the first N stale assets (0 = no limit). Useful for testing.",
     )
     parser.add_argument(
+        "--no-rescan",
+        action="store_true",
+        help="Skip the enumeration freshness check (don't offer to re-run stale discoveries)",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Print every stale asset as it is found",
@@ -873,6 +1138,22 @@ def main() -> int:
     if not stale:
         log.info("No stale assets found. Nothing to do.")
         return 0
+
+    # -----------------------------------------------------------------------
+    # Enumeration freshness check — rescan stale discoveries before deleting
+    # -----------------------------------------------------------------------
+    if not args.no_rescan:
+        new_stale, new_total = run_stale_enumeration_rescans(
+            session, stale, cutoff, api_key, team_id, args.page_size, args.verbose, args.workers,
+        )
+        if new_total > 0:
+            total_scanned = new_total
+        if len(new_stale) < len(stale):
+            stale = new_stale
+            print_scan_summary(stale, total_scanned, cutoff, args.days)
+            if not stale:
+                log.info("All previously stale assets were refreshed by rescans. Nothing to delete.")
+                return 0
 
     # -----------------------------------------------------------------------
     # Safety checks
